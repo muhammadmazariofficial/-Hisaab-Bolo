@@ -164,7 +164,7 @@ interface WindowWithSpeechRecognition extends Window {
   webkitSpeechRecognition?: SpeechRecognitionConstructor;
 }
 
-const REQUEST_TIMEOUT_MS = 25_000;
+const REQUEST_TIMEOUT_MS = 45_000;
 
 function AppLoadingSkeleton() {
   return (
@@ -853,7 +853,7 @@ export default function Home() {
 
         setSheetError(
           isTimeout
-            ? "Request timed out after 25 seconds. Please check your connection or GEMINI_API_KEY and try again."
+            ? "Request timed out after 45 seconds. Please check your connection or GEMINI_API_KEY and try again."
             : error instanceof Error && error.message
               ? `Network error: ${error.message}`
               : "Network error — server se rabta nahi ho saka.",
@@ -1003,7 +1003,7 @@ export default function Home() {
     if (isSubmitting) return;
 
     const RecognitionCtor = getSpeechRecognitionConstructor();
-    if (isIOSDevice() || !RecognitionCtor) {
+    if (!RecognitionCtor) {
       void startAudioRecording();
       return;
     }
@@ -1015,7 +1015,7 @@ export default function Home() {
 
     const recognition = new RecognitionCtor();
     recognition.lang = speechLang;
-    recognition.continuous = false;
+    recognition.continuous = true;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
 
@@ -1025,16 +1025,15 @@ export default function Home() {
     };
 
     recognition.onresult = (event: SpeechRecognitionEventLike) => {
-      let combined = "";
+      const segments: string[] = [];
       for (let i = 0; i < event.results.length; i += 1) {
-        combined += event.results[i]?.[0]?.transcript ?? "";
+        const piece = event.results[i]?.[0]?.transcript?.trim();
+        if (piece) segments.push(piece);
       }
-      const trimmed = combined.trim();
-      transcriptRef.current = trimmed;
-      setLiveTranscript(trimmed);
-      if (trimmed) {
-        setInputText(trimmed);
-      }
+      const combined = segments.join(" ").trim();
+      transcriptRef.current = combined;
+      setLiveTranscript(combined);
+      setInputText(combined);
     };
 
     recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
@@ -1043,6 +1042,7 @@ export default function Home() {
       if (event.error === "aborted") return;
 
       if (
+        !transcriptRef.current.trim() &&
         (event.error === "not-allowed" ||
           event.error === "service-not-allowed" ||
           event.error === "audio-capture") &&
@@ -1093,6 +1093,7 @@ export default function Home() {
 
   const handleCloseSheet = () => {
     audioCancelledRef.current = true;
+    transcriptRef.current = "";
     if (
       mediaRecorderRef.current &&
       mediaRecorderRef.current.state !== "inactive"
@@ -1111,6 +1112,12 @@ export default function Home() {
   const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (isSubmitting || !inputText.trim()) return;
+    if (isListening) {
+      transcriptRef.current = "";
+      recognitionRef.current?.abort();
+      setIsListening(false);
+      setRecordingMode("none");
+    }
     void submitCommand(inputText);
   };
 
@@ -1208,7 +1215,7 @@ export default function Home() {
         (error instanceof Error && error.name === "AbortError");
       setCoachError(
         isTimeout
-          ? "Request timed out after 25 seconds. Please try again."
+          ? "Request timed out after 45 seconds. Please try again."
           : error instanceof Error && error.message
             ? `Network error: ${error.message}`
             : "Network error — Coach se rabta nahi ho saka.",
@@ -3015,7 +3022,25 @@ export default function Home() {
               </div>
             )}
 
-            <div className="mt-5 flex flex-col items-center gap-2.5">
+            <div className="mt-5 flex flex-col items-center gap-3">
+              {(isListening || liveTranscript || (isSubmitting && submittingSource === "audio")) && (
+                <div
+                  aria-live="polite"
+                  className={`w-full rounded-2xl border px-3.5 py-2.5 text-[13px] leading-relaxed ${
+                    isDark
+                      ? "border-[#272930] bg-[#111215] text-[#F4F5F7]"
+                      : "border-[#E5E5EA] bg-[#F5F5F7] text-[#1D1D1F]"
+                  }`}
+                >
+                  {liveTranscript ||
+                    (submittingSource === "audio" && isSubmitting
+                      ? "Audio samajh raha hoon..."
+                      : recordingMode === "audio"
+                        ? "Sun raha hoon... Bolne ke baad dubara Mic dabayein"
+                        : "Bolna shuru karein...")}
+                </div>
+              )}
+
               <div className="relative flex items-center justify-center">
                 {isListening && (
                   <>
@@ -3064,7 +3089,7 @@ export default function Home() {
               </div>
 
               <p className={`flex items-center justify-center gap-2 text-center text-[13px] font-medium ${secondaryText}`}>
-                {isListening && recordingMode === "audio" && (
+                {isListening && (
                   <span
                     aria-hidden="true"
                     className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#F43F5E]"
@@ -3072,9 +3097,7 @@ export default function Home() {
                 )}
                 <span>
                   {isListening
-                    ? recordingMode === "audio"
-                      ? "Sun raha hoon... Bolne ke baad dubara Mic dabayein"
-                      : "Sun raha hoon..."
+                    ? "Sun raha hoon... Bolne ke baad dubara Mic dabayein"
                     : isSubmitting
                       ? submittingSource === "audio"
                         ? "Audio samajh raha hoon..."
@@ -3084,23 +3107,6 @@ export default function Home() {
                         : "Voice unavailable — neeche type karein"}
                 </span>
               </p>
-
-              {(isListening || liveTranscript || (isSubmitting && submittingSource === "audio")) && (
-                <div
-                  className={`w-full rounded-2xl border px-3.5 py-2.5 text-[13px] ${
-                    isDark
-                      ? "border-[#272930] bg-[#111215] text-[#F4F5F7]"
-                      : "border-[#E5E5EA] bg-[#F5F5F7] text-[#1D1D1F]"
-                  }`}
-                >
-                  {liveTranscript ||
-                    (submittingSource === "audio" && isSubmitting
-                      ? "Audio samajh raha hoon..."
-                      : recordingMode === "audio"
-                        ? "Sun raha hoon... Bolne ke baad dubara Mic dabayein"
-                        : "Bolna shuru karein...")}
-                </div>
-              )}
             </div>
 
             <form onSubmit={handleFormSubmit} className="mt-4 flex gap-2">

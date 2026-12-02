@@ -4,10 +4,10 @@ import { NextResponse } from "next/server";
 
 dns.setDefaultResultOrder("ipv4first");
 
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"] as const;
-const MODEL_TIMEOUT_MS = 8000;
+const MODEL_TIMEOUT_MS = 12000;
 
 interface CoachTransactionInput {
   type: "expense" | "income";

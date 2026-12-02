@@ -4,10 +4,10 @@ import { NextResponse } from "next/server";
 
 dns.setDefaultResultOrder("ipv4first");
 
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"] as const;
-const MODEL_TIMEOUT_MS = 8000;
+const MODEL_TIMEOUT_MS = 12000;
 
 const ALLOWED_TYPES = ["expense", "income"] as const;
 const ALLOWED_CATEGORIES = [
@@ -98,27 +98,13 @@ const AUDIO_RESPONSE_SCHEMA = {
   additionalProperties: false,
 };
 
-const SYSTEM_INSTRUCTION = `You are a Pakistani personal finance assistant ("Hisaab Bolo") that parses Urdu, Roman Urdu, English, and mixed voice commands into structured PKR transaction JSON.
-
-A single command may contain ONE or MULTIPLE transactions (e.g., "Aaj 450 ki biryani khai aur 300 ka petrol dalwaya", or "5000 freelance se aaye aur 1200 bijli ka bill diya"). Extract EVERY distinct transaction into the "transactions" array.
-
-Rules for each item in "transactions":
-1. "type": "income" if the user received/earned money (e.g., salary, freelance, bonus, aaye, mile, kamaye, received), otherwise "expense".
-2. "amount": positive number in PKR. Convert colloquial/spoken or Urdu/Roman Urdu numbers (e.g., "sau" = 100, "dhai sau" = 250, "hazaar"/"hazar"/"k" = 1000, "paanch hazar" = 5000). If no amount is identifiable for an item, set amount to 0.
-3. "category": strictly one of: ${ALLOWED_CATEGORIES.join(", ")}.
-   - "Food": meals, snacks, chai, groceries, restaurants.
-   - "Transport": petrol, fuel, Uber/InDrive/Careem/Yango, bus, rickshaw, fare.
-   - "Bills": electricity, gas, internet, mobile load/package, rent, utilities.
-   - "Shopping": clothes, shoes, electronics, household items.
-   - "Education": fees, books, courses, stationery.
-   - "Health": doctor, medicine, pharmacy, lab tests.
-   - "Entertainment": movies, games, outings, subscriptions.
-   - "Freelance/Income": freelance payments, salary, client payouts, or other income.
-   - "Other": when none of the above apply.
-4. "description": concise, clean English or Roman Urdu summary (2-6 words, e.g., "Biryani lunch", "Petrol refill", "Freelance payment").
-
-Rule for "reply":
-- Write a short, friendly Roman Urdu confirmation summarizing all extracted transactions (e.g., "Rs. 450 Food mein add ho gaye!" for one item, or "2 entries add ho gayin: Rs. 450 Food aur Rs. 300 Transport!" for multiple items).`;
+const SYSTEM_INSTRUCTION = `Parse Urdu, Roman Urdu, and English finance commands into PKR JSON.
+Extract EVERY transaction into "transactions":
+- "type": "income" (salary, freelance, bonus, received, aaye, mile, kamaye) else "expense".
+- "amount": positive PKR number (sau=100, dhai sau=250, hazar/k=1000). 0 if unknown.
+- "category": strictly one of ${ALLOWED_CATEGORIES.join(", ")}.
+- "description": concise 2-4 word summary.
+"reply": 1 short Roman Urdu confirmation covering all extracted items (e.g. "3 entries add ho gayin: Rs. 450 Food, Rs. 300 Transport...").`;
 
 function isValidTransactionItem(value: unknown): value is ParsedTransactionItem {
   if (typeof value !== "object" || value === null) {
@@ -638,6 +624,9 @@ export async function POST(request: Request) {
               },
             ],
             store: false,
+            generation_config: {
+              thinking_level: "minimal",
+            },
             response_format: {
               type: "text",
               mime_type: "application/json",
@@ -764,6 +753,9 @@ export async function POST(request: Request) {
             system_instruction: SYSTEM_INSTRUCTION,
             input: text,
             store: false,
+            generation_config: {
+              thinking_level: "minimal",
+            },
             response_format: {
               type: "text",
               mime_type: "application/json",
