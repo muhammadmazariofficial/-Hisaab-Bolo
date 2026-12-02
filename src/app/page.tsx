@@ -664,6 +664,9 @@ export default function Home() {
   >("none");
   const [liveTranscript, setLiveTranscript] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submittingSource, setSubmittingSource] = useState<
+    "none" | "text" | "audio"
+  >("none");
   const [sheetError, setSheetError] = useState<string | null>(null);
 
   // Export Report Modal State
@@ -739,6 +742,7 @@ export default function Home() {
       if ("audioBase64" in payload && !payload.audioBase64.trim()) return;
 
       setIsSubmitting(true);
+      setSubmittingSource("audioBase64" in payload ? "audio" : "text");
       setSheetError(null);
       setToast(null);
 
@@ -764,16 +768,6 @@ export default function Home() {
           data = null;
         }
 
-        if (!response.ok) {
-          setSheetError(
-            data?.error ||
-              `Request failed (HTTP ${response.status}). Dobara koshish karein.`,
-          );
-          return;
-        }
-
-        const items = data?.transactions;
-        const reply = data?.reply;
         const serverTranscript =
           typeof data?.transcript === "string" && data.transcript.trim()
             ? data.transcript.trim()
@@ -783,6 +777,18 @@ export default function Home() {
           setLiveTranscript(serverTranscript);
           setInputText(serverTranscript);
         }
+
+        if (!response.ok) {
+          setSheetError(
+            data?.reply ||
+              data?.error ||
+              `Request failed (HTTP ${response.status}). Dobara koshish karein.`,
+          );
+          return;
+        }
+
+        const items = data?.transactions;
+        const reply = data?.reply;
 
         const isValidItem = (item: unknown): item is ParsedTransactionItem =>
           typeof item === "object" &&
@@ -855,6 +861,7 @@ export default function Home() {
       } finally {
         window.clearTimeout(timeoutId);
         setIsSubmitting(false);
+        setSubmittingSource("none");
       }
     },
     [],
@@ -934,6 +941,13 @@ export default function Home() {
           (isIOSDevice() ? "audio/mp4" : "audio/webm");
 
         const audioBlob = new Blob(chunks, { type: cleanMime });
+        if (audioBlob.size === 0) {
+          setSheetError(
+            "Audio capture khali rahi (0 bytes). Mic permission check kar ke dubara tap karein.",
+          );
+          return;
+        }
+
         void blobToBase64(audioBlob)
           .then((audioBase64) =>
             submitParseRequest({ audioBase64, mimeType: cleanMime }),
@@ -946,7 +960,7 @@ export default function Home() {
       };
 
       mediaRecorderRef.current = recorder;
-      recorder.start();
+      recorder.start(250);
       setRecordingMode("audio");
       setIsListening(true);
     } catch (error) {
@@ -972,6 +986,13 @@ export default function Home() {
       mediaRecorderRef.current &&
       mediaRecorderRef.current.state !== "inactive"
     ) {
+      if (typeof mediaRecorderRef.current.requestData === "function") {
+        try {
+          mediaRecorderRef.current.requestData();
+        } catch {
+          // Ignore if recorder does not support requestData before stop
+        }
+      }
       mediaRecorderRef.current.stop();
       return;
     }
@@ -3042,19 +3063,29 @@ export default function Home() {
                 </motion.button>
               </div>
 
-              <p className={`text-[13px] font-medium ${secondaryText}`}>
-                {isListening
-                  ? recordingMode === "audio"
-                    ? "Recording... Tap again to stop"
-                    : "Sun raha hoon..."
-                  : isSubmitting
-                    ? "Hisaab samajh raha hoon..."
-                    : voiceSupported
-                      ? "Mic dabaa kar bolein"
-                      : "Voice unavailable — neeche type karein"}
+              <p className={`flex items-center justify-center gap-2 text-center text-[13px] font-medium ${secondaryText}`}>
+                {isListening && recordingMode === "audio" && (
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#F43F5E]"
+                  />
+                )}
+                <span>
+                  {isListening
+                    ? recordingMode === "audio"
+                      ? "Sun raha hoon... Bolne ke baad dubara Mic dabayein"
+                      : "Sun raha hoon..."
+                    : isSubmitting
+                      ? submittingSource === "audio"
+                        ? "Audio samajh raha hoon..."
+                        : "Hisaab samajh raha hoon..."
+                      : voiceSupported
+                        ? "Mic dabaa kar bolein"
+                        : "Voice unavailable — neeche type karein"}
+                </span>
               </p>
 
-              {(isListening || liveTranscript) && (
+              {(isListening || liveTranscript || (isSubmitting && submittingSource === "audio")) && (
                 <div
                   className={`w-full rounded-2xl border px-3.5 py-2.5 text-[13px] ${
                     isDark
@@ -3063,9 +3094,11 @@ export default function Home() {
                   }`}
                 >
                   {liveTranscript ||
-                    (recordingMode === "audio"
-                      ? "Recording... Tap the mic button again when finished."
-                      : "Bolna shuru karein...")}
+                    (submittingSource === "audio" && isSubmitting
+                      ? "Audio samajh raha hoon..."
+                      : recordingMode === "audio"
+                        ? "Sun raha hoon... Bolne ke baad dubara Mic dabayein"
+                        : "Bolna shuru karein...")}
                 </div>
               )}
             </div>

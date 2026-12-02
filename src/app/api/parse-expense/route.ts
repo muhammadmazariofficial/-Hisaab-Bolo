@@ -500,16 +500,19 @@ const AUDIO_USER_PROMPT =
   "Listen carefully to this voice command in Urdu, Roman Urdu, or English. First transcribe the speech into the 'transcript' field (use natural Roman Urdu or English script), then extract every expense or income transaction in PKR into 'transactions' and write a friendly Roman Urdu 'reply'.";
 
 function normalizeAudioMimeType(rawMime: unknown): string {
-  if (typeof rawMime !== "string" || !rawMime.trim()) {
+  const cleanMimeType = (
+    typeof rawMime === "string" && rawMime.trim() ? rawMime : "audio/mp4"
+  )
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  if (!cleanMimeType.startsWith("audio/")) {
     return "audio/mp4";
   }
-  const base = rawMime.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!base.startsWith("audio/")) {
-    return "audio/mp4";
-  }
-  if (base === "audio/x-m4a") return "audio/m4a";
-  if (base === "audio/x-wav") return "audio/wav";
-  return base;
+  if (cleanMimeType === "audio/x-m4a") return "audio/m4a";
+  if (cleanMimeType === "audio/x-wav") return "audio/wav";
+  return cleanMimeType;
 }
 
 function stripDataUrlPrefix(rawBase64: string): string {
@@ -598,22 +601,26 @@ export async function POST(request: Request) {
       );
     }
 
-    const mimeType = normalizeAudioMimeType(record.mimeType);
+    const cleanMimeType = normalizeAudioMimeType(record.mimeType);
     const interactionAudioMime =
-      mimeType === "audio/mp4" ? "audio/m4a" : mimeType;
+      cleanMimeType === "audio/mp4" ? "audio/m4a" : cleanMimeType;
 
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey || apiKey === "YOUR_KEY_HERE") {
+      const missingKeyMsg =
+        "Voice audio transcription ke liye GEMINI_API_KEY configured nahi hai. Neeche text mein likhein.";
       return NextResponse.json(
         {
-          error:
-            "Voice audio transcription requires GEMINI_API_KEY. Please type your expense below.",
+          error: missingKeyMsg,
+          reply: missingKeyMsg,
         },
         { status: 422 },
       );
     }
 
     const client = new GoogleGenAI({ apiKey });
+    let heardTranscript: string | undefined;
+    let lastModelError = "";
 
     for (const model of GEMINI_MODELS) {
       // Attempt 1: Interactions API with audio content block
@@ -647,6 +654,9 @@ export async function POST(request: Request) {
         if (outputText && (!interaction.errors || interaction.errors.length === 0)) {
           const parsed: unknown = JSON.parse(outputText);
           if (isValidParseExpenseResult(parsed)) {
+            if (typeof parsed.transcript === "string" && parsed.transcript.trim()) {
+              heardTranscript = parsed.transcript.trim();
+            }
             const normalized = normalizeModelOutput(parsed);
             if (normalized) {
               return NextResponse.json(normalized, { status: 200 });
@@ -654,8 +664,9 @@ export async function POST(request: Request) {
           }
         }
       } catch (error) {
+        lastModelError = extractErrorMessage(error);
         console.warn(
-          `Audio interaction failed on ${model} (${extractErrorMessage(error)}); trying generateContent inlineData.`,
+          `Audio interaction failed on ${model} (${lastModelError}); trying generateContent inlineData.`,
         );
       }
 
@@ -671,7 +682,7 @@ export async function POST(request: Request) {
                 {
                   inlineData: {
                     data: cleanAudioBase64,
-                    mimeType,
+                    mimeType: cleanMimeType,
                   },
                 },
               ],
@@ -689,6 +700,9 @@ export async function POST(request: Request) {
         if (outputText) {
           const parsed: unknown = JSON.parse(outputText);
           if (isValidParseExpenseResult(parsed)) {
+            if (typeof parsed.transcript === "string" && parsed.transcript.trim()) {
+              heardTranscript = parsed.transcript.trim();
+            }
             const normalized = normalizeModelOutput(parsed);
             if (normalized) {
               return NextResponse.json(normalized, { status: 200 });
@@ -696,16 +710,24 @@ export async function POST(request: Request) {
           }
         }
       } catch (error) {
+        lastModelError = extractErrorMessage(error);
         console.warn(
-          `Audio generateContent failed on ${model} (${extractErrorMessage(error)}); trying next model.`,
+          `Audio generateContent failed on ${model} (${lastModelError}); trying next model.`,
         );
       }
     }
 
+    const failureMessage = heardTranscript
+      ? `Awaaz suni ("${heardTranscript}") lekin PKR amount samajh nahi aaya. Dubara bol kar koshish karein ya neeche edit karein.`
+      : lastModelError
+        ? "Audio transcription mein masla aaya. Dubara bol kar koshish karein ya neeche type karein."
+        : "Awaaz samajh nahi aayi ya PKR amount detect nahi hua. Dubara bol kar koshish karein ya neeche type karein.";
+
     return NextResponse.json(
       {
-        error:
-          "Awaaz samajh nahi aayi ya PKR amount detect nahi hua. Dubara bol kar koshish karein ya neeche type karein.",
+        ...(heardTranscript ? { transcript: heardTranscript } : {}),
+        error: failureMessage,
+        reply: failureMessage,
       },
       { status: 422 },
     );
