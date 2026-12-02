@@ -105,10 +105,15 @@ interface ParsedTransactionItem {
 }
 
 interface ParseExpenseResponse {
+  transcript?: string;
   transactions: ParsedTransactionItem[];
   reply: string;
   error?: string;
 }
+
+type ParseCommandPayload =
+  | { text: string }
+  | { audioBase64: string; mimeType: string };
 
 interface CoachAdvice {
   summary: string;
@@ -231,6 +236,69 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null 
   if (typeof window === "undefined") return null;
   const win = window as WindowWithSpeechRecognition;
   return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function isIOSDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const isClassicIOS = /iPad|iPhone|iPod/i.test(ua);
+  const isIPadOS =
+    navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  return isClassicIOS || isIPadOS;
+}
+
+function isAudioRecordingSupported(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") {
+    return false;
+  }
+  return Boolean(
+    navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === "function" &&
+      typeof MediaRecorder !== "undefined",
+  );
+}
+
+function pickSupportedAudioMimeType(): string {
+  if (
+    typeof MediaRecorder === "undefined" ||
+    typeof MediaRecorder.isTypeSupported !== "function"
+  ) {
+    return isIOSDevice() ? "audio/mp4" : "audio/webm";
+  }
+  const candidates = isIOSDevice()
+    ? ["audio/mp4", "audio/aac", "audio/webm;codecs=opus", "audio/webm"]
+    : [
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/mp4",
+        "audio/ogg;codecs=opus",
+      ];
+  for (const candidate of candidates) {
+    if (MediaRecorder.isTypeSupported(candidate)) {
+      return candidate;
+    }
+  }
+  return "";
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result !== "string") {
+        reject(new Error("Could not read recorded audio."));
+        return;
+      }
+      const commaIdx = reader.result.indexOf(",");
+      resolve(
+        commaIdx !== -1 ? reader.result.slice(commaIdx + 1) : reader.result,
+      );
+    };
+    reader.onerror = () => {
+      reject(new Error("Failed to encode recorded audio."));
+    };
+    reader.readAsDataURL(blob);
+  });
 }
 
 function AnimatedPKR({ value }: { value: number }) {
@@ -591,6 +659,9 @@ export default function Home() {
   const [isSheetOpen, setIsSheetOpen] = useState(false);
   const [inputText, setInputText] = useState("");
   const [isListening, setIsListening] = useState(false);
+  const [recordingMode, setRecordingMode] = useState<
+    "none" | "speech" | "audio"
+  >("none");
   const [liveTranscript, setLiveTranscript] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
@@ -620,8 +691,21 @@ export default function Home() {
 
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const transcriptRef = useRef("");
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioCancelledRef = useRef(false);
 
   const speechSupported = isClient && getSpeechRecognitionConstructor() !== null;
+  const audioSupported = isClient && isAudioRecordingSupported();
+  const voiceSupported = speechSupported || audioSupported;
+
+  const stopMediaTracks = useCallback(() => {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (!toast || toast.kind !== "success") return;
@@ -634,133 +718,272 @@ export default function Home() {
   useEffect(() => {
     return () => {
       recognitionRef.current?.abort();
+      audioCancelledRef.current = true;
+      if (
+        mediaRecorderRef.current &&
+        mediaRecorderRef.current.state !== "inactive"
+      ) {
+        mediaRecorderRef.current.stop();
+      }
+      stopMediaTracks();
     };
-  }, []);
+  }, [stopMediaTracks]);
 
   const toggleTheme = () => {
     themeStore.write(isDark ? "light" : "dark");
   };
 
-  const submitCommand = useCallback(async (rawCommand: string) => {
-    const text = rawCommand.trim();
-    if (!text) return;
+  const submitParseRequest = useCallback(
+    async (payload: ParseCommandPayload) => {
+      if ("text" in payload && !payload.text.trim()) return;
+      if ("audioBase64" in payload && !payload.audioBase64.trim()) return;
 
-    setIsSubmitting(true);
-    setSheetError(null);
-    setToast(null);
-
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => {
-      controller.abort();
-    }, REQUEST_TIMEOUT_MS);
-
-    try {
-      const response = await fetch("/api/parse-expense", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-        signal: controller.signal,
-      });
-
-      let data: Partial<ParseExpenseResponse> | null = null;
-      try {
-        data = (await response.json()) as Partial<ParseExpenseResponse>;
-      } catch {
-        data = null;
-      }
-
-      if (!response.ok) {
-        setSheetError(
-          data?.error ||
-            `Request failed (HTTP ${response.status}). Dobara koshish karein.`,
-        );
-        return;
-      }
-
-      const items = data?.transactions;
-      const reply = data?.reply;
-
-      const isValidItem = (item: unknown): item is ParsedTransactionItem =>
-        typeof item === "object" &&
-        item !== null &&
-        ((item as ParsedTransactionItem).type === "expense" ||
-          (item as ParsedTransactionItem).type === "income") &&
-        typeof (item as ParsedTransactionItem).amount === "number" &&
-        Number.isFinite((item as ParsedTransactionItem).amount) &&
-        typeof (item as ParsedTransactionItem).category === "string" &&
-        typeof (item as ParsedTransactionItem).description === "string";
-
-      if (
-        !Array.isArray(items) ||
-        items.length === 0 ||
-        !items.every(isValidItem) ||
-        typeof reply !== "string"
-      ) {
-        setSheetError("Server se ghalat format mila. Dobara try karein.");
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      const newTransactions: Transaction[] = items.map((item, index) => ({
-        id:
-          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-            ? crypto.randomUUID()
-            : `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
-        type: item.type,
-        amount: item.amount,
-        category: item.category,
-        description: item.description,
-        reply,
-        createdAt: nowIso,
-      }));
-
-      const updated = [...newTransactions, ...transactionsStore.getSnapshot()];
-      transactionsStore.write(updated);
-
-      setInputText("");
-      setLiveTranscript("");
+      setIsSubmitting(true);
       setSheetError(null);
-      setIsSheetOpen(false);
-      setToast({
-        kind: "success",
-        message: reply,
-        detail:
+      setToast(null);
+
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => {
+        controller.abort();
+      }, REQUEST_TIMEOUT_MS);
+
+      try {
+        const response = await fetch("/api/parse-expense", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            "text" in payload ? { text: payload.text.trim() } : payload,
+          ),
+          signal: controller.signal,
+        });
+
+        let data: Partial<ParseExpenseResponse> | null = null;
+        try {
+          data = (await response.json()) as Partial<ParseExpenseResponse>;
+        } catch {
+          data = null;
+        }
+
+        if (!response.ok) {
+          setSheetError(
+            data?.error ||
+              `Request failed (HTTP ${response.status}). Dobara koshish karein.`,
+          );
+          return;
+        }
+
+        const items = data?.transactions;
+        const reply = data?.reply;
+        const serverTranscript =
+          typeof data?.transcript === "string" && data.transcript.trim()
+            ? data.transcript.trim()
+            : undefined;
+
+        if (serverTranscript) {
+          setLiveTranscript(serverTranscript);
+          setInputText(serverTranscript);
+        }
+
+        const isValidItem = (item: unknown): item is ParsedTransactionItem =>
+          typeof item === "object" &&
+          item !== null &&
+          ((item as ParsedTransactionItem).type === "expense" ||
+            (item as ParsedTransactionItem).type === "income") &&
+          typeof (item as ParsedTransactionItem).amount === "number" &&
+          Number.isFinite((item as ParsedTransactionItem).amount) &&
+          typeof (item as ParsedTransactionItem).category === "string" &&
+          typeof (item as ParsedTransactionItem).description === "string";
+
+        if (
+          !Array.isArray(items) ||
+          items.length === 0 ||
+          !items.every(isValidItem) ||
+          typeof reply !== "string"
+        ) {
+          setSheetError("Server se ghalat format mila. Dobara try karein.");
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const newTransactions: Transaction[] = items.map((item, index) => ({
+          id:
+            typeof crypto !== "undefined" &&
+            typeof crypto.randomUUID === "function"
+              ? crypto.randomUUID()
+              : `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
+          type: item.type,
+          amount: item.amount,
+          category: item.category,
+          description: item.description,
+          reply,
+          createdAt: nowIso,
+        }));
+
+        const updated = [...newTransactions, ...transactionsStore.getSnapshot()];
+        transactionsStore.write(updated);
+
+        const summaryDetail =
           newTransactions.length === 1
             ? `${newTransactions[0].description} · ${formatPKR(newTransactions[0].amount)}`
             : `${newTransactions.length} entries added · ${newTransactions
                 .map((tx) => `${tx.description} (${formatPKR(tx.amount)})`)
-                .join(", ")}`,
-      });
-    } catch (error) {
-      const isTimeout =
-        (error instanceof DOMException && error.name === "AbortError") ||
-        (error instanceof Error && error.name === "AbortError");
+                .join(", ")}`;
 
+        setInputText("");
+        setLiveTranscript("");
+        setSheetError(null);
+        setIsSheetOpen(false);
+        setToast({
+          kind: "success",
+          message: reply,
+          detail: serverTranscript
+            ? `"${serverTranscript}" · ${summaryDetail}`
+            : summaryDetail,
+        });
+      } catch (error) {
+        const isTimeout =
+          (error instanceof DOMException && error.name === "AbortError") ||
+          (error instanceof Error && error.name === "AbortError");
+
+        setSheetError(
+          isTimeout
+            ? "Request timed out after 25 seconds. Please check your connection or GEMINI_API_KEY and try again."
+            : error instanceof Error && error.message
+              ? `Network error: ${error.message}`
+              : "Network error — server se rabta nahi ho saka.",
+        );
+      } finally {
+        window.clearTimeout(timeoutId);
+        setIsSubmitting(false);
+      }
+    },
+    [],
+  );
+
+  const submitCommand = useCallback(
+    async (rawCommand: string) => {
+      const text = rawCommand.trim();
+      if (!text) return;
+      await submitParseRequest({ text });
+    },
+    [submitParseRequest],
+  );
+
+  const startAudioRecording = useCallback(async () => {
+    if (isSubmitting) return;
+    if (!isAudioRecordingSupported()) {
       setSheetError(
-        isTimeout
-          ? "Request timed out after 25 seconds. Please check your connection or GEMINI_API_KEY and try again."
-          : error instanceof Error && error.message
-            ? `Network error: ${error.message}`
-            : "Network error — server se rabta nahi ho saka.",
+        "Audio recording browser mein support nahi hai. Neeche type karein.",
       );
-    } finally {
-      window.clearTimeout(timeoutId);
-      setIsSubmitting(false);
+      return;
     }
-  }, []);
+
+    setSheetError(null);
+    setLiveTranscript("");
+    audioCancelledRef.current = false;
+    audioChunksRef.current = [];
+    stopMediaTracks();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const selectedMime = pickSupportedAudioMimeType();
+      const recorder = selectedMime
+        ? new MediaRecorder(stream, { mimeType: selectedMime })
+        : new MediaRecorder(stream);
+
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        stopMediaTracks();
+        mediaRecorderRef.current = null;
+        setIsListening(false);
+        setRecordingMode("none");
+        setSheetError("Audio recording fail ho gayi. Dobara koshish karein.");
+      };
+
+      recorder.onstop = () => {
+        stopMediaTracks();
+        mediaRecorderRef.current = null;
+        setIsListening(false);
+        setRecordingMode("none");
+
+        if (audioCancelledRef.current) {
+          audioChunksRef.current = [];
+          return;
+        }
+
+        const chunks = audioChunksRef.current;
+        audioChunksRef.current = [];
+        if (chunks.length === 0) {
+          setSheetError("Koi audio record nahi hui. Dubara tap kar ke bolein.");
+          return;
+        }
+
+        const rawMime =
+          recorder.mimeType ||
+          selectedMime ||
+          (isIOSDevice() ? "audio/mp4" : "audio/webm");
+        const cleanMime =
+          rawMime.split(";")[0]?.trim() ||
+          (isIOSDevice() ? "audio/mp4" : "audio/webm");
+
+        const audioBlob = new Blob(chunks, { type: cleanMime });
+        void blobToBase64(audioBlob)
+          .then((audioBase64) =>
+            submitParseRequest({ audioBase64, mimeType: cleanMime }),
+          )
+          .catch(() => {
+            setSheetError(
+              "Audio process karne mein masla aaya. Dubara try karein.",
+            );
+          });
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecordingMode("audio");
+      setIsListening(true);
+    } catch (error) {
+      stopMediaTracks();
+      setIsListening(false);
+      setRecordingMode("none");
+
+      const denied =
+        error instanceof DOMException &&
+        (error.name === "NotAllowedError" ||
+          error.name === "PermissionDeniedError");
+      setSheetError(
+        denied
+          ? "Microphone permission allow karein (Settings > Safari/Chrome > Microphone) ya neeche type karein."
+          : "Microphone start nahi ho saka. Dubara koshish karein ya type karein.",
+      );
+    }
+  }, [isSubmitting, stopMediaTracks, submitParseRequest]);
 
   const stopListening = useCallback(() => {
+    if (
+      recordingMode === "audio" &&
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== "inactive"
+    ) {
+      mediaRecorderRef.current.stop();
+      return;
+    }
     recognitionRef.current?.stop();
-  }, []);
+  }, [recordingMode]);
 
   const startListening = useCallback(() => {
     if (isSubmitting) return;
 
     const RecognitionCtor = getSpeechRecognitionConstructor();
-    if (!RecognitionCtor) {
-      setSheetError(
-        "Browser voice recognition support nahi karta. Neeche type karein.",
-      );
+    if (isIOSDevice() || !RecognitionCtor) {
+      void startAudioRecording();
       return;
     }
 
@@ -776,6 +999,7 @@ export default function Home() {
     recognition.maxAlternatives = 1;
 
     recognition.onstart = () => {
+      setRecordingMode("speech");
       setIsListening(true);
     };
 
@@ -794,7 +1018,18 @@ export default function Home() {
 
     recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
       setIsListening(false);
+      setRecordingMode("none");
       if (event.error === "aborted") return;
+
+      if (
+        (event.error === "not-allowed" ||
+          event.error === "service-not-allowed" ||
+          event.error === "audio-capture") &&
+        isAudioRecordingSupported()
+      ) {
+        void startAudioRecording();
+        return;
+      }
 
       const msg =
         event.error === "not-allowed" || event.error === "service-not-allowed"
@@ -807,6 +1042,7 @@ export default function Home() {
 
     recognition.onend = () => {
       setIsListening(false);
+      setRecordingMode("none");
       recognitionRef.current = null;
       const captured = transcriptRef.current.trim();
       transcriptRef.current = "";
@@ -820,9 +1056,14 @@ export default function Home() {
       recognition.start();
     } catch {
       setIsListening(false);
-      setSheetError("Microphone start nahi ho saka. Dubara koshish karein.");
+      setRecordingMode("none");
+      if (isAudioRecordingSupported()) {
+        void startAudioRecording();
+      } else {
+        setSheetError("Microphone start nahi ho saka. Dubara koshish karein.");
+      }
     }
-  }, [isSubmitting, speechLang, submitCommand]);
+  }, [isSubmitting, speechLang, startAudioRecording, submitCommand]);
 
   const handleOpenSheet = () => {
     setSheetError(null);
@@ -830,10 +1071,19 @@ export default function Home() {
   };
 
   const handleCloseSheet = () => {
+    audioCancelledRef.current = true;
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== "inactive"
+    ) {
+      mediaRecorderRef.current.stop();
+    }
+    stopMediaTracks();
     if (isListening) {
       recognitionRef.current?.abort();
-      setIsListening(false);
     }
+    setIsListening(false);
+    setRecordingMode("none");
     setIsSheetOpen(false);
   };
 
@@ -2772,8 +3022,8 @@ export default function Home() {
                   whileTap={{ scale: 0.92 }}
                   type="button"
                   onClick={isListening ? stopListening : startListening}
-                  disabled={isSubmitting || (!speechSupported && !isListening)}
-                  aria-label={isListening ? "Stop listening" : "Start listening"}
+                  disabled={isSubmitting || (!voiceSupported && !isListening)}
+                  aria-label={isListening ? "Stop recording" : "Start voice recording"}
                   className={`relative z-10 flex h-16 w-16 items-center justify-center rounded-full transition-colors disabled:opacity-50 ${
                     isListening
                       ? "bg-[#F43F5E] text-white"
@@ -2794,10 +3044,12 @@ export default function Home() {
 
               <p className={`text-[13px] font-medium ${secondaryText}`}>
                 {isListening
-                  ? "Sun raha hoon..."
+                  ? recordingMode === "audio"
+                    ? "Recording... Tap again to stop"
+                    : "Sun raha hoon..."
                   : isSubmitting
                     ? "Hisaab samajh raha hoon..."
-                    : speechSupported
+                    : voiceSupported
                       ? "Mic dabaa kar bolein"
                       : "Voice unavailable — neeche type karein"}
               </p>
@@ -2810,7 +3062,10 @@ export default function Home() {
                       : "border-[#E5E5EA] bg-[#F5F5F7] text-[#1D1D1F]"
                   }`}
                 >
-                  {liveTranscript || "Bolna shuru karein..."}
+                  {liveTranscript ||
+                    (recordingMode === "audio"
+                      ? "Recording... Tap the mic button again when finished."
+                      : "Bolna shuru karein...")}
                 </div>
               )}
             </div>

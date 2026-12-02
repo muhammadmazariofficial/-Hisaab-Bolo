@@ -33,51 +33,68 @@ interface ParsedTransactionItem {
 }
 
 interface ParseExpenseResult {
+  transcript?: string;
   transactions: ParsedTransactionItem[];
   reply: string;
 }
 
-const EXPENSE_RESPONSE_SCHEMA = {
-  type: "object",
-  properties: {
-    transactions: {
-      type: "array",
-      minItems: 1,
-      description:
-        "All transactions extracted from the user's command (one or multiple).",
-      items: {
-        type: "object",
-        properties: {
-          type: {
-            type: "string",
-            enum: [...ALLOWED_TYPES],
-            description: 'Whether the transaction is an "expense" or "income".',
-          },
-          amount: {
-            type: "number",
-            description: "Numeric transaction amount in PKR (Pakistani Rupees).",
-          },
-          category: {
-            type: "string",
-            enum: [...ALLOWED_CATEGORIES],
-            description: "Best-fitting category from the allowed list.",
-          },
-          description: {
-            type: "string",
-            description: "Short, clean summary of this transaction.",
-          },
+const TRANSACTION_SCHEMA_PROPERTIES = {
+  transactions: {
+    type: "array",
+    minItems: 1,
+    description:
+      "All transactions extracted from the user's command (one or multiple).",
+    items: {
+      type: "object",
+      properties: {
+        type: {
+          type: "string",
+          enum: [...ALLOWED_TYPES],
+          description: 'Whether the transaction is an "expense" or "income".',
         },
-        required: ["type", "amount", "category", "description"],
-        additionalProperties: false,
+        amount: {
+          type: "number",
+          description: "Numeric transaction amount in PKR (Pakistani Rupees).",
+        },
+        category: {
+          type: "string",
+          enum: [...ALLOWED_CATEGORIES],
+          description: "Best-fitting category from the allowed list.",
+        },
+        description: {
+          type: "string",
+          description: "Short, clean summary of this transaction.",
+        },
       },
-    },
-    reply: {
-      type: "string",
-      description:
-        'Short, friendly Roman Urdu confirmation message covering all added transactions (e.g., "Rs. 450 Food aur Rs. 300 Transport mein add ho gaye!").',
+      required: ["type", "amount", "category", "description"],
+      additionalProperties: false,
     },
   },
+  reply: {
+    type: "string",
+    description:
+      'Short, friendly Roman Urdu confirmation message covering all added transactions (e.g., "Rs. 450 Food aur Rs. 300 Transport mein add ho gaye!").',
+  },
+};
+
+const EXPENSE_RESPONSE_SCHEMA = {
+  type: "object",
+  properties: TRANSACTION_SCHEMA_PROPERTIES,
   required: ["transactions", "reply"],
+  additionalProperties: false,
+};
+
+const AUDIO_RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    transcript: {
+      type: "string",
+      description:
+        "Exact transcription of the spoken Urdu, Roman Urdu, or English voice command (prefer Roman Urdu / English script when clear; empty string only if completely silent).",
+    },
+    ...TRANSACTION_SCHEMA_PROPERTIES,
+  },
+  required: ["transcript", "transactions", "reply"],
   additionalProperties: false,
 };
 
@@ -130,6 +147,7 @@ function isValidParseExpenseResult(value: unknown): value is ParseExpenseResult 
   const record = value as Record<string, unknown>;
 
   return (
+    (record.transcript === undefined || typeof record.transcript === "string") &&
     Array.isArray(record.transactions) &&
     record.transactions.length > 0 &&
     record.transactions.every(isValidTransactionItem) &&
@@ -478,6 +496,65 @@ function parseExpensesLocally(rawInput: string): ParseExpenseResult | null {
   return { transactions, reply };
 }
 
+const AUDIO_USER_PROMPT =
+  "Listen carefully to this voice command in Urdu, Roman Urdu, or English. First transcribe the speech into the 'transcript' field (use natural Roman Urdu or English script), then extract every expense or income transaction in PKR into 'transactions' and write a friendly Roman Urdu 'reply'.";
+
+function normalizeAudioMimeType(rawMime: unknown): string {
+  if (typeof rawMime !== "string" || !rawMime.trim()) {
+    return "audio/mp4";
+  }
+  const base = rawMime.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!base.startsWith("audio/")) {
+    return "audio/mp4";
+  }
+  if (base === "audio/x-m4a") return "audio/m4a";
+  if (base === "audio/x-wav") return "audio/wav";
+  return base;
+}
+
+function stripDataUrlPrefix(rawBase64: string): string {
+  const commaIdx = rawBase64.indexOf(",");
+  if (rawBase64.startsWith("data:") && commaIdx !== -1) {
+    return rawBase64.slice(commaIdx + 1).trim();
+  }
+  return rawBase64.trim();
+}
+
+function normalizeModelOutput(
+  parsed: ParseExpenseResult,
+): ParseExpenseResult | null {
+  const transcript =
+    typeof parsed.transcript === "string" && parsed.transcript.trim()
+      ? parsed.transcript.trim()
+      : undefined;
+
+  let validTransactions = parsed.transactions
+    .filter((tx) => tx.amount > 0)
+    .map((tx) => ({
+      type: tx.type,
+      amount: tx.amount,
+      category: tx.category,
+      description: tx.description.trim(),
+    }));
+
+  if (validTransactions.length === 0 && transcript) {
+    const localFromTranscript = parseExpensesLocally(transcript);
+    if (localFromTranscript) {
+      validTransactions = localFromTranscript.transactions;
+    }
+  }
+
+  if (validTransactions.length === 0) {
+    return null;
+  }
+
+  return {
+    ...(transcript ? { transcript } : {}),
+    transactions: validTransactions,
+    reply: parsed.reply.trim(),
+  };
+}
+
 export async function POST(request: Request) {
   let body: unknown;
   try {
@@ -496,10 +573,151 @@ export async function POST(request: Request) {
     );
   }
 
-  const rawText = (body as { text?: unknown }).text;
+  const record = body as {
+    text?: unknown;
+    audioBase64?: unknown;
+    mimeType?: unknown;
+  };
+
+  const hasAudio =
+    typeof record.audioBase64 === "string" &&
+    record.audioBase64.trim().length > 0;
+
+  if (hasAudio) {
+    const cleanAudioBase64 = stripDataUrlPrefix(record.audioBase64 as string);
+    if (!cleanAudioBase64) {
+      return NextResponse.json(
+        { error: 'Field "audioBase64" must be non-empty base64 audio data.' },
+        { status: 400 },
+      );
+    }
+    if (cleanAudioBase64.length > 12_000_000) {
+      return NextResponse.json(
+        { error: "Recorded audio clip is too large. Please keep clips concise." },
+        { status: 400 },
+      );
+    }
+
+    const mimeType = normalizeAudioMimeType(record.mimeType);
+    const interactionAudioMime =
+      mimeType === "audio/mp4" ? "audio/m4a" : mimeType;
+
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey || apiKey === "YOUR_KEY_HERE") {
+      return NextResponse.json(
+        {
+          error:
+            "Voice audio transcription requires GEMINI_API_KEY. Please type your expense below.",
+        },
+        { status: 422 },
+      );
+    }
+
+    const client = new GoogleGenAI({ apiKey });
+
+    for (const model of GEMINI_MODELS) {
+      // Attempt 1: Interactions API with audio content block
+      try {
+        const interaction = await client.interactions.create(
+          {
+            model,
+            system_instruction: SYSTEM_INSTRUCTION,
+            input: [
+              { type: "text", text: AUDIO_USER_PROMPT },
+              {
+                type: "audio",
+                data: cleanAudioBase64,
+                mime_type: interactionAudioMime,
+              },
+            ],
+            store: false,
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: AUDIO_RESPONSE_SCHEMA,
+            },
+          },
+          {
+            timeout_ms: MODEL_TIMEOUT_MS,
+            retries: { strategy: "none" },
+          },
+        );
+
+        const outputText = interaction.output_text?.trim();
+        if (outputText && (!interaction.errors || interaction.errors.length === 0)) {
+          const parsed: unknown = JSON.parse(outputText);
+          if (isValidParseExpenseResult(parsed)) {
+            const normalized = normalizeModelOutput(parsed);
+            if (normalized) {
+              return NextResponse.json(normalized, { status: 200 });
+            }
+          }
+        }
+      } catch (error) {
+        console.warn(
+          `Audio interaction failed on ${model} (${extractErrorMessage(error)}); trying generateContent inlineData.`,
+        );
+      }
+
+      // Attempt 2: generateContent with inlineData { data, mimeType }
+      try {
+        const response = await client.models.generateContent({
+          model,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { text: AUDIO_USER_PROMPT },
+                {
+                  inlineData: {
+                    data: cleanAudioBase64,
+                    mimeType,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: "application/json",
+            responseJsonSchema: AUDIO_RESPONSE_SCHEMA,
+            abortSignal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+          },
+        });
+
+        const outputText = response.text?.trim();
+        if (outputText) {
+          const parsed: unknown = JSON.parse(outputText);
+          if (isValidParseExpenseResult(parsed)) {
+            const normalized = normalizeModelOutput(parsed);
+            if (normalized) {
+              return NextResponse.json(normalized, { status: 200 });
+            }
+          }
+        }
+      } catch (error) {
+        console.warn(
+          `Audio generateContent failed on ${model} (${extractErrorMessage(error)}); trying next model.`,
+        );
+      }
+    }
+
+    return NextResponse.json(
+      {
+        error:
+          "Awaaz samajh nahi aayi ya PKR amount detect nahi hua. Dubara bol kar koshish karein ya neeche type karein.",
+      },
+      { status: 422 },
+    );
+  }
+
+  const rawText = record.text;
   if (typeof rawText !== "string" || rawText.trim().length === 0) {
     return NextResponse.json(
-      { error: 'Field "text" is required and must be a non-empty string.' },
+      {
+        error:
+          'Field "text" or "audioBase64" is required and must be non-empty.',
+      },
       { status: 400 },
     );
   }
@@ -559,21 +777,9 @@ export async function POST(request: Request) {
           continue;
         }
 
-        const validTransactions = parsed.transactions
-          .filter((tx) => tx.amount > 0)
-          .map((tx) => ({
-            type: tx.type,
-            amount: tx.amount,
-            category: tx.category,
-            description: tx.description.trim(),
-          }));
-
-        if (validTransactions.length > 0) {
-          const result: ParseExpenseResult = {
-            transactions: validTransactions,
-            reply: parsed.reply.trim(),
-          };
-          return NextResponse.json(result, { status: 200 });
+        const normalized = normalizeModelOutput(parsed);
+        if (normalized) {
+          return NextResponse.json(normalized, { status: 200 });
         }
       } catch (error) {
         console.warn(
